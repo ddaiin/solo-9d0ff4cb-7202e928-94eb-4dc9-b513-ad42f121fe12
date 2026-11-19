@@ -90,12 +90,19 @@ async def lifespan(app: FastAPI):
             user=os.environ.get("PGUSER", "app"),
             password=os.environ.get("PGPASSWORD", "app"),
         ),
+        shutdown_timeout=float(os.environ.get("POOL_SHUTDOWN_TIMEOUT", "15")),
     ))
     await pool.start()
     app.state.pool = pool
     logger.info("pool ready: %s", await pool.stats())
-    yield
-    await pool.close()
+    try:
+        yield
+    finally:
+        # 先停止接收新请求（uvicorn 已先行关闭监听），再优雅关停连接池：
+        # 等待/接管脏连接清理，关闭所有连接，期间不再补开连接。
+        logger.info("shutting down: closing pool")
+        await pool.close()
+        logger.info("shutdown complete: %s", await pool.stats())
 
 
 app = FastAPI(
@@ -112,6 +119,13 @@ app = FastAPI(
 async def _on_acquire_timeout(req: Request, exc: AcquireTimeoutError):
     return JSONResponse(
         {"error": "acquire_timeout", "detail": str(exc)}, status_code=503)
+
+
+@app.exception_handler(PoolClosedError)
+async def _on_pool_closed(req: Request, exc: PoolClosedError):
+    # 服务正在关停：明确返回 503，而不是 500。
+    return JSONResponse(
+        {"error": "pool_closed", "detail": str(exc)}, status_code=503)
 
 
 @app.exception_handler(QueryTimeout)

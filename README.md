@@ -13,6 +13,11 @@ FastAPI + 自研异步连接池解决这些问题：
   **关闭并更换新连接**；
 - 连接数有硬上限：每条连接始终属于一个槽位，更换时先关旧再开新，
   取消与归还交错也不会越限；
+- **优雅关停**：收到 `SIGTERM` 后先拒绝新请求并唤醒排队者，等待正在
+  进行的脏连接清理完成；超过 `POOL_SHUTDOWN_TIMEOUT` 仍未完成时取消
+  并接管清理，关闭池内每一条连接（包括仍被借出的连接），
+  `cleaning` / `in_use` / `opened_connections` 等计数收敛到 0，关停期间
+  不再补开任何连接；
 - 会话级只读（`default_transaction_read_only=on`），本 API 只暴露
   固定的 SELECT 查询，不执行任意 SQL。
 
@@ -27,6 +32,13 @@ docker compose up --build
 - PostgreSQL：`localhost:5432`，用户/密码/库均为 `app`/`app`/`demo`
 
 连接池大小用环境变量 `POOL_SIZE` 控制（默认 4，见 `docker-compose.yml`）。
+关停预算用 `POOL_SHUTDOWN_TIMEOUT` 控制（默认 15 秒）：在此时间内等待
+脏连接清理完成，超时则取消清理并接管。
+
+关停示例：`docker compose stop api`（或 `docker compose down`）。uvicorn
+收到 `SIGTERM` 后先停止接新请求，再执行 lifespan 关停；Compose 已设置
+`stop_grace_period: 35s`，覆盖 15 秒池预算加清理时间。日志中可见
+`pool closing: ...` 与 `pool closed: ...` 两行，后者各项计数应为 0。
 
 ## 接口
 
@@ -73,6 +85,20 @@ python tests/selftest.py
 以及取消与归还交错的压力测试（全程校验
 `idle + in_use + cleaning == size` 且 `opened_connections <= size`）。
 
+优雅关停的定向测试（需要可连的 PostgreSQL）：
+
+```bash
+pip install -r tests/requirements.txt
+# 默认连 127.0.0.1:5432；可用 PGHOST/PGPORT/... 覆盖
+python tests/test_shutdown.py
+```
+
+覆盖：查询超时后清理未完成即 `close()`（等待清理完成、计数收敛、
+不补开连接）、清理卡死时关停接管（取消清理并关闭连接）、有排队请求
+时关停、并发/重复 `close()`、关停期间拒绝新连接、`close()` 自身被取消
+后可重试、借出验证途中被取消仍归还连接、关停后重新 `start()` 可用、
+以及原有借还/排队超时/脏连接回收行为。
+
 ## 关键设计
 
 - **槽位模型**：池大小固定，每条连接处于 `idle / in_use / cleaning`
@@ -87,12 +113,21 @@ python tests/selftest.py
 - **借出前把关**：借出时先做本地状态检查；空闲超过
   `checkout_verify_after` 秒（默认 10）的连接额外做一次 `SELECT 1`
   活性验证，防止数据库重启后把已死的空闲连接借给请求。
+- **关停不丢槽位**：池显式登记所有打开与借出的连接。`close()` 先置
+  `_closed` 并唤醒排队者（`acquire()` 立即抛 `PoolClosedError`），再在
+  `shutdown_timeout` 内等待 `waiting/in_use/cleaning` 归零；超时则取消
+  清理任务并接管——清理协程的 `finally` 会关闭连接、归还 `cleaning`
+  计数，关停随后再统一关闭空闲、借出及登记表中所有残留连接。后台
+  清理与补开新连接在关停后都会提前退出，因此关停期间连接数只减不增。
 
 ## 已知限制
 
 - 连接关闭失败（如对端无响应且超时）时，客户端按已关闭记账，服务端
   可能短暂残留连接，依赖 PostgreSQL 的 TCP keepalive 最终回收；
   `/pool/stats` 的 `opened_connections` 是客户端视角。
+- 关停时若清理超过 `POOL_SHUTDOWN_TIMEOUT`，会取消清理并直接关闭连接；
+  此时该连接不会做服务端取消/回滚的完整验证，但连接关闭后服务端会
+  终止其会话，不会把脏会话留给下一个请求。
 - 排队唤醒不保证严格 FIFO（`asyncio.Condition` 语义），极端情况下
   可能有请求等待偏久，但都会在自己的 `acquire_timeout` 内得到确定结果。
 - 单进程单事件循环；多副本部署时每个进程各有自己的连接池，

@@ -24,8 +24,14 @@ services:
       PGUSER: app
       PGPASSWORD: app
       POOL_SIZE: "4"
+      # 关停预算（秒）：先在此时间内等待脏连接清理完成，超时则取消并
+      # 接管。uvicorn 默认给优雅关停 30 秒，两者需留出余量。
+      POOL_SHUTDOWN_TIMEOUT: "15"
     depends_on:
       db:
         condition: service_healthy
     ports:
       - "8000:8000"
+    # 收到 docker stop 的 SIGTERM 后，uvicorn 先停止接新请求，再执行
+    # lifespan 关停（等待/接管清理并关闭所有连接）。
+    stop_grace_period: 35s
